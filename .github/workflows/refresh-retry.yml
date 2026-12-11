@@ -1,0 +1,78 @@
+# Generated from the private repo by ci/public-workflows.py - do not edit here.
+name: Better — retry interrupted refresh
+'on':
+  workflow_run:
+    workflows:
+    - Better — refresh prices
+    types:
+    - completed
+    branches:
+    - main
+  workflow_dispatch: null
+permissions:
+  contents: read
+  actions: write
+concurrency:
+  group: refresh-retry-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+env:
+  NODE_EXTRA_CA_CERTS: certs/missing-intermediates.pem
+jobs:
+  retry:
+    if: |-
+      github.event.workflow_run.run_attempt == 1 && (github.event.workflow_run.conclusion == 'cancelled' ||
+       github.event.workflow_run.conclusion == 'failure' ||
+       github.event.workflow_run.conclusion == 'timed_out') &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+    - name: Quiet logs
+      shell: bash
+      run: |-
+        cat > /tmp/ci-quiet.sh <<'EOF'
+        mkdir -p /tmp/ci-logs
+        n=$(ls /tmp/ci-logs | wc -l | tr -d ' ')
+        L=/tmp/ci-logs/$(printf %03d "$n")-$GITHUB_JOB.log
+        echo "### $GITHUB_JOB / ${GITHUB_ACTION:-step} $(date -u +%FT%TZ)" > "$L"
+        start=$(date +%s)
+        bash --noprofile --norc -eo pipefail "$1" >>"$L" 2>&1; s=$?
+        grep -E '^::(error|warning|notice)' "$L" | cut -c1-300 | head -20 || true
+        echo "exit $s after $(( $(date +%s) - start ))s (full log: encrypted artifact)"
+        exit $s
+        EOF
+    - name: Wait thirty minutes before retrying
+      run: sleep 1800
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        ref: main
+        persist-credentials: false
+        repository: graf-zasranec/mycatalog-am
+        ssh-key: ${{ secrets.PRIVATE_REPO_KEY }}
+    - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      with:
+        node-version: '22'
+    - name: Retry once unless another refresh superseded it
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+      run: node tools/retry-refresh.mjs
+    - name: Encrypt the logs
+      if: always()
+      shell: bash
+      env:
+        LOG_KEY: ${{ secrets.LOG_KEY }}
+      run: |-
+        [ -d /tmp/ci-logs ] || exit 0; [ -n "$LOG_KEY" ] || { echo "no LOG_KEY"; exit 0; }
+        mkdir -p /tmp/ci-logs-out && tar czf - -C /tmp ci-logs | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:LOG_KEY -out /tmp/ci-logs-out/payload.enc
+    - name: Save the encrypted logs
+      if: always()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: logs-retry-${{ github.run_attempt }}
+        path: /tmp/ci-logs-out/payload.enc
+        retention-days: 7
+        if-no-files-found: ignore
+        overwrite: true
+defaults:
+  run:
+    shell: bash /tmp/ci-quiet.sh {0}

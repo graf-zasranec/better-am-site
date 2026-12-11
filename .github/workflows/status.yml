@@ -1,0 +1,88 @@
+# Generated from the private repo by ci/public-workflows.py - do not edit here.
+name: Better — morning status
+'on':
+  schedule:
+  - cron: 30 5 * * *
+  workflow_dispatch: null
+permissions:
+  contents: read
+  actions: read
+jobs:
+  status:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+    - name: Quiet logs
+      shell: bash
+      run: |-
+        cat > /tmp/ci-quiet.sh <<'EOF'
+        mkdir -p /tmp/ci-logs
+        n=$(ls /tmp/ci-logs | wc -l | tr -d ' ')
+        L=/tmp/ci-logs/$(printf %03d "$n")-$GITHUB_JOB.log
+        echo "### $GITHUB_JOB / ${GITHUB_ACTION:-step} $(date -u +%FT%TZ)" > "$L"
+        start=$(date +%s)
+        bash --noprofile --norc -eo pipefail "$1" >>"$L" 2>&1; s=$?
+        grep -E '^::(error|warning|notice)' "$L" | cut -c1-300 | head -20 || true
+        echo "exit $s after $(( $(date +%s) - start ))s (full log: encrypted artifact)"
+        exit $s
+        EOF
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        ref: main
+        sparse-checkout: |
+          data/prices.json
+          data/phones.json
+          tools/status-report.mjs
+        sparse-checkout-cone-mode: false
+        fetch-depth: 0
+        filter: tree:0
+        repository: graf-zasranec/mycatalog-am
+        ssh-key: ${{ secrets.PRIVATE_REPO_KEY }}
+    - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      with:
+        node-version: '22'
+    - name: Install rclone
+      run: sudo apt-get update -qq && sudo apt-get install -y -qq rclone
+    - name: Report
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        RCLONE_CONFIG_R2_TYPE: s3
+        RCLONE_CONFIG_R2_PROVIDER: Cloudflare
+        RCLONE_CONFIG_R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+        RCLONE_CONFIG_R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        RCLONE_CONFIG_R2_ENDPOINT: https://6ca2b81b161112ae6e43682626aa0196.r2.cloudflarestorage.com
+        LOG_KEY: ${{ secrets.LOG_KEY }}
+      run: |
+        # about 31 list calls a day against the free million a month
+        size=$(rclone size r2:better-images --json 2>/dev/null || echo '{}')
+        bytes=$(echo "$size" | jq -r '.bytes // empty'); count=$(echo "$size" | jq -r '.count // empty')
+        # last week's prices from git, and what the last crawl saw but could not match
+        # from git, not the GitHub API: the workflows also run from the public repo, whose token cannot read this one (11 Dec 2026)
+        old=$(git rev-list -1 --before='7 days ago' HEAD || true)
+        [ -n "$old" ] && git show "$old:data/prices.json" > week-ago.json 2>/dev/null || true
+        run=$(gh run list -w 'Better — refresh prices' -s success -L 1 --json databaseId -q '.[0].databaseId' || true)
+        [ -n "$run" ] && gh run download "$run" -n unmatched -D unmatched-enc || true
+        [ -f unmatched-enc/payload.enc ] && { mkdir -p unmatched && openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:LOG_KEY -d -in unmatched-enc/payload.enc | tar xzf - -C unmatched --strip-components=1; } || true
+        node tools/status-report.mjs ${bytes:+--r2-bytes $bytes --r2-objects $count} \
+          $( [ -s week-ago.json ] && echo --week-ago week-ago.json ) $( [ -s unmatched/unmatched.json ] && echo --unmatched unmatched/unmatched.json )
+    - name: Encrypt the logs
+      if: always()
+      shell: bash
+      env:
+        LOG_KEY: ${{ secrets.LOG_KEY }}
+      run: |-
+        [ -d /tmp/ci-logs ] || exit 0; [ -n "$LOG_KEY" ] || { echo "no LOG_KEY"; exit 0; }
+        mkdir -p /tmp/ci-logs-out && tar czf - -C /tmp ci-logs | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:LOG_KEY -out /tmp/ci-logs-out/payload.enc
+    - name: Save the encrypted logs
+      if: always()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: logs-status-${{ github.run_attempt }}
+        path: /tmp/ci-logs-out/payload.enc
+        retention-days: 7
+        if-no-files-found: ignore
+        overwrite: true
+defaults:
+  run:
+    shell: bash /tmp/ci-quiet.sh {0}

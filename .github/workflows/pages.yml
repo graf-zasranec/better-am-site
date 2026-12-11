@@ -1,0 +1,233 @@
+# Generated from the private repo by ci/public-workflows.py - do not edit here.
+name: Better — publish site
+'on':
+  workflow_run:
+    workflows:
+    - Better — refresh prices
+    - Better — stock check
+    types:
+    - completed
+  workflow_dispatch:
+    inputs:
+      test:
+        description: 'Build and check only: no R2 upload, no Pages deploy'
+        type: boolean
+        default: false
+permissions:
+  actions: read
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      PAGES_ARTIFACT: github-pages-${{ github.run_attempt }}
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url || steps.retry_deploy.outputs.page_url }}
+    steps:
+    - name: Quiet logs
+      shell: bash
+      run: |-
+        cat > /tmp/ci-quiet.sh <<'EOF'
+        mkdir -p /tmp/ci-logs
+        n=$(ls /tmp/ci-logs | wc -l | tr -d ' ')
+        L=/tmp/ci-logs/$(printf %03d "$n")-$GITHUB_JOB.log
+        echo "### $GITHUB_JOB / ${GITHUB_ACTION:-step} $(date -u +%FT%TZ)" > "$L"
+        start=$(date +%s)
+        bash --noprofile --norc -eo pipefail "$1" >>"$L" 2>&1; s=$?
+        grep -E '^::(error|warning|notice)' "$L" | cut -c1-300 | head -20 || true
+        echo "exit $s after $(( $(date +%s) - start ))s (full log: encrypted artifact)"
+        exit $s
+        EOF
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        ref: main
+        repository: graf-zasranec/mycatalog-am
+        ssh-key: ${{ secrets.PRIVATE_REPO_KEY }}
+    - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      with:
+        node-version: '22'
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+      with:
+        python-version: '3.12'
+    - name: Install rclone
+      run: for i in 1 2 3; do sudo apt-get update -qq && sudo apt-get install -y -qq rclone && exit 0; sleep 20; done; exit 1
+    - id: thumbs
+      uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+      with:
+        path: images/thumb
+        key: thumbs-${{ hashFiles('data/thumbnails.json') }}
+        restore-keys: thumbs-
+    - name: Thumbnails from R2 when the cache is empty
+      if: steps.thumbs.outputs.cache-matched-key == ''
+      env:
+        RCLONE_CONFIG_R2_TYPE: s3
+        RCLONE_CONFIG_R2_PROVIDER: Cloudflare
+        RCLONE_CONFIG_R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+        RCLONE_CONFIG_R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        RCLONE_CONFIG_R2_ENDPOINT: https://6ca2b81b161112ae6e43682626aa0196.r2.cloudflarestorage.com
+        RCLONE_CONFIG_R2_NO_CHECK_BUCKET: 'true'
+      run: |
+        mkdir -p images/thumb
+        rclone copy r2:better-images/images/thumb images/thumb --transfers 32 --checkers 32 --stats-one-line -v 2>&1 | tail -2
+        ls images/thumb | wc -l
+    - name: Photo derivatives
+      run: |
+        python -m pip install -q 'pillow==12.3.0'
+        for producer in photo-box thumbnails social; do
+          python3 "tools/$producer.py" | tail -1 || echo "::warning::$producer failed; publishing the committed files"
+        done
+    - name: Build the site
+      run: |
+        npm ci --ignore-scripts
+        node build.mjs | tail -4
+        # every bundle a built page names must exist
+        node tools/release-assets.mjs
+    - name: Delete leftover photos
+      run: |
+        node tools/prune-photos.mjs && python3 tools/thumbnails.py | tail -1 || echo "::warning::prune-photos did not run"
+    - name: Keep the thumbnails for the next publish
+      if: hashFiles('data/thumbnails.json') != ''
+      continue-on-error: true
+      uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+      with:
+        path: images/thumb
+        key: thumbs-${{ hashFiles('data/thumbnails.json') }}
+    - name: Tests
+      continue-on-error: ${{ github.event_name == 'workflow_run' }}
+      run: |
+        npm test > test.log 2>&1 || { tail -30 test.log; exit 1; }
+        tail -2 test.log
+        node tools/terms-gaps.mjs --check | tail -1 || echo "::warning::untranslated spec terms"
+        node tools/spec-gaps.mjs --check | tail -1 || echo "::warning::missing specs"
+    - name: Carry over the live release's bundles
+      run: node tools/keep-live-bundles.mjs .
+    - name: Check the build points at img.better.am
+      run: |
+        for f in index.html p/apple-iphone-17/index.html; do
+          grep -q 'https://img.better.am' "$f" || { echo "::error::$f was built before the R2 move; not publishing"; exit 1; }
+        done
+    - name: Copy new photos to R2
+      env:
+        RCLONE_CONFIG_R2_TYPE: s3
+        RCLONE_CONFIG_R2_PROVIDER: Cloudflare
+        RCLONE_CONFIG_R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+        RCLONE_CONFIG_R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        RCLONE_CONFIG_R2_ENDPOINT: https://6ca2b81b161112ae6e43682626aa0196.r2.cloudflarestorage.com
+        RCLONE_CONFIG_R2_NO_CHECK_BUCKET: 'true'
+      run: |
+        set -euo pipefail
+        # thumbnails carry a hash of their photo in the name, so they never change
+        # sync, not copy (owner 28 Nov): old thumbnails of replaced or removed photos are deleted too;
+        # --max-delete stops a broken build from emptying the bucket
+        # sync deletes from R2 whatever is not here: only when every thumbnail the site names is here,
+        # else (an empty cache and a failed R2 copy) upload the new ones and delete nothing
+        missing=$(node -e "const fs=require('fs');let n=0;for(const t of Object.values(JSON.parse(fs.readFileSync('data/thumbnails.json','utf8')))){const b=t.slice(0,-5);for(const f of [t,b+'-240.webp',b+'-320.webp'])if(!fs.existsSync(f))n++}console.log(n)")
+        if [ "$missing" = 0 ]; then mode=sync; else mode=copy; echo "::warning::$missing thumbnails missing here; uploading new ones only, deleting nothing"; fi
+        rclone $mode images/thumb r2:better-images/images/thumb --checksum --transfers 32 --checkers 32 --max-delete 15000 \
+          --header-upload 'Cache-Control: public, max-age=31536000, immutable' --stats-one-line -v 2>&1 | tail -3
+        # photos and share cards keep their name when replaced: an hour in browsers, six at the edge
+        for d in cut social; do
+          rclone sync images/$d r2:better-images/images/$d --checksum --transfers 32 --checkers 32 --max-delete 15000 \
+            --header-upload 'Cache-Control: public, max-age=3600, s-maxage=21600' --stats-one-line -v 2>&1 | tail -3
+        done
+      if: '!inputs.test'
+    - name: Assemble the site without the R2 photos
+      run: |
+        set -euo pipefail
+        mkdir -p _site
+        tar --exclude=./.git --exclude=./.github --exclude=./_site --exclude=./node_modules \
+            --exclude=./images/cut --exclude=./images/thumb --exclude=./images/social \
+            --exclude=./images/_src --exclude=./images/_cand \
+            --exclude=./tools --exclude=./docs --exclude=./graphify-out --exclude=./.codex \
+            --exclude='./*.md' --exclude='./images/*.txt' --exclude='./*.mjs' --exclude=./refresh.cmd \
+            --exclude=./package.json --exclude=./package-lock.json --exclude=./_app.js --exclude=./_shell.html \
+            --exclude=./.gitignore --exclude=./.gitattributes -cf - . | tar -xf - -C _site
+        # nothing the site loads may have been left out
+        for f in index.html sw.js site.webmanifest robots.txt data/history.json; do test -s "_site/$f" || { echo "::error::$f missing"; exit 1; }; done
+        ! grep -rqE '"/?(tools|docs)/' _site/index.html || { echo "::error::index.html links into an excluded folder"; exit 1; }
+        # Owner, 11 Dec 2026: crawl results, shop maps, link lists and QA files are not published.
+        # Only what browsers, the app (phones/prices/thumbnails), the message bot (bot/) and the photo
+        # backlog read goes live; the rest stays in the repo for the build.
+        keep='^(site-.*|details|startup|bot|startup-manifest\.json|history\.json|prices\.json|phones\.json|thumbnails\.json|photos-needed\.json)$'
+        for f in _site/data/*; do n=$(basename "$f"); [[ "$n" =~ $keep ]] || rm -rf -- "$f"; done
+        rm -rf _site/certs
+        echo "data/ published: $(ls _site/data | grep -vc '^site-') files + $(ls _site/data | grep -c '^site-') bundles"
+        for f in data/history.json data/startup-manifest.json data/prices.json; do test -s "_site/$f" || { echo "::error::$f missing after the data trim"; exit 1; }; done
+        # the site-wide share cards (hy + the /ru/ and /en/ ones) are linked from better.am itself;
+        # copying only better-am.jpg left /ru/ and /en/ shares without a picture (404, health check 11 Dec)
+        mkdir -p _site/images/social && cp images/social/better-am.jpg images/social/better-am-hy.jpg \
+          images/social/better-am-ru.jpg images/social/better-am-en.jpg _site/images/social/
+        touch _site/.nojekyll
+        du -sh _site | cut -f1
+    - name: Snapshot the live sitemap
+      continue-on-error: true
+      run: node tools/indexnow.mjs --snapshot "$RUNNER_TEMP/live-lastmod.json"
+      if: '!inputs.test'
+    - id: upload
+      uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9
+      with:
+        path: _site
+        name: ${{ env.PAGES_ARTIFACT }}
+      if: '!inputs.test'
+    - name: Wait for Pages artifact metadata
+      env:
+        GH_TOKEN: ${{ github.token }}
+        ARTIFACT_ID: ${{ steps.upload.outputs.artifact_id }}
+      run: |
+        set -euo pipefail
+        for delay in 0 2 4 8 16 20; do
+          sleep "$delay"
+          if gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID" \
+              --jq 'select(.expired == false) | .name' | grep -Fxq "$PAGES_ARTIFACT"; then
+            exit 0
+          fi
+        done
+        echo "::error::The uploaded github-pages artifact did not become visible"
+        exit 1
+      if: '!inputs.test'
+    - id: deploy
+      continue-on-error: true
+      uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346
+      with:
+        artifact_name: ${{ env.PAGES_ARTIFACT }}
+      if: '!inputs.test'
+    - name: Wait before retrying Pages
+      if: (steps.deploy.outcome == 'failure') && (!inputs.test)
+      run: sleep 20
+    - id: retry_deploy
+      if: (steps.deploy.outcome == 'failure') && (!inputs.test)
+      uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346
+      with:
+        artifact_name: ${{ env.PAGES_ARTIFACT }}
+    - name: Tell Bing which pages changed (IndexNow)
+      if: (steps.deploy.outcome == 'success' || steps.retry_deploy.outcome == 'success') && (!inputs.test)
+      continue-on-error: true
+      run: node tools/indexnow.mjs --submit "$RUNNER_TEMP/live-lastmod.json"
+    - name: Encrypt the logs
+      if: always()
+      shell: bash
+      env:
+        LOG_KEY: ${{ secrets.LOG_KEY }}
+      run: |-
+        [ -d /tmp/ci-logs ] || exit 0; [ -n "$LOG_KEY" ] || { echo "no LOG_KEY"; exit 0; }
+        mkdir -p /tmp/ci-logs-out && tar czf - -C /tmp ci-logs | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:LOG_KEY -out /tmp/ci-logs-out/payload.enc
+    - name: Save the encrypted logs
+      if: always()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: logs-publish-${{ github.run_attempt }}
+        path: /tmp/ci-logs-out/payload.enc
+        retention-days: 7
+        if-no-files-found: ignore
+        overwrite: true
+defaults:
+  run:
+    shell: bash /tmp/ci-quiet.sh {0}

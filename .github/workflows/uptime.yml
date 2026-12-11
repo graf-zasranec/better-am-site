@@ -1,0 +1,58 @@
+# Generated from the private repo by ci/public-workflows.py - do not edit here.
+name: Better — uptime
+'on':
+  schedule:
+  - cron: '*/15 * * * *'
+  workflow_dispatch: null
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+    - name: Quiet logs
+      shell: bash
+      run: |-
+        cat > /tmp/ci-quiet.sh <<'EOF'
+        mkdir -p /tmp/ci-logs
+        n=$(ls /tmp/ci-logs | wc -l | tr -d ' ')
+        L=/tmp/ci-logs/$(printf %03d "$n")-$GITHUB_JOB.log
+        echo "### $GITHUB_JOB / ${GITHUB_ACTION:-step} $(date -u +%FT%TZ)" > "$L"
+        start=$(date +%s)
+        bash --noprofile --norc -eo pipefail "$1" >>"$L" 2>&1; s=$?
+        grep -E '^::(error|warning|notice)' "$L" | cut -c1-300 | head -20 || true
+        echo "exit $s after $(( $(date +%s) - start ))s (full log: encrypted artifact)"
+        exit $s
+        EOF
+    - name: Front page, the price data and one product page answer with the catalogue
+      run: |
+        set -e
+        fail() { echo "::error::$1"; exit 1; }
+        home=$(curl -sfL --max-time 30 --retry 2 https://better.am/) || fail "https://better.am/ did not answer"
+        price_asset=$(grep -oE 'data/site-prices(\.[a-f0-9]+)?\.js' <<< "$home" | head -n 1) || fail "front page is not the catalogue"
+        test -n "$price_asset" || fail "front page has no price data reference"
+        curl -sfL --max-time 30 --retry 2 -o /dev/null "https://better.am/$price_asset" || fail "referenced price data missing"
+        product=$(curl -sfL --max-time 30 --retry 2 https://better.am/p/apple-iphone-17/) || fail "product page missing"
+        grep -q 'Better.am' <<< "$product" || fail "product page is not the catalogue"
+        echo "better.am is up"
+    - name: Encrypt the logs
+      if: always()
+      shell: bash
+      env:
+        LOG_KEY: ${{ secrets.LOG_KEY }}
+      run: |-
+        [ -d /tmp/ci-logs ] || exit 0; [ -n "$LOG_KEY" ] || { echo "no LOG_KEY"; exit 0; }
+        mkdir -p /tmp/ci-logs-out && tar czf - -C /tmp ci-logs | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:LOG_KEY -out /tmp/ci-logs-out/payload.enc
+    - name: Save the encrypted logs
+      if: always()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: logs-check-${{ github.run_attempt }}
+        path: /tmp/ci-logs-out/payload.enc
+        retention-days: 7
+        if-no-files-found: ignore
+        overwrite: true
+defaults:
+  run:
+    shell: bash /tmp/ci-quiet.sh {0}

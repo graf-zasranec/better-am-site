@@ -1,0 +1,29 @@
+# Generated from the private repo by ci/public-workflows.py - do not edit here.
+name: Better — key check
+'on':
+  workflow_dispatch: null
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        repository: graf-zasranec/mycatalog-am
+        ssh-key: ${{ secrets.PRIVATE_REPO_KEY }}
+        sparse-checkout: package.json
+    - name: Read and write the private repo
+      env:
+        K1: ${{ secrets.LOG_KEY }}
+        K2: ${{ secrets.R2_ACCESS_KEY_ID }}
+        K3: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        K4: ${{ secrets.BETTER_RELAY_KEY }}
+      run: |-
+        git log -1 --format="private main: %h %cd" --date=iso
+        b=ci-key-check-${{ github.run_id }}
+        git push -q origin "HEAD:refs/heads/$b" && git push -q origin --delete "$b" && echo "write OK"
+        for k in K1:LOG_KEY K2:R2_ACCESS_KEY_ID K3:R2_SECRET_ACCESS_KEY K4:BETTER_RELAY_KEY; do
+          v=${k%%:*}; [ -n "${!v}" ] && echo "${k#*:} set" || { echo "::error::${k#*:} missing"; bad=1; }
+        done; exit ${bad:-0}

@@ -1,0 +1,178 @@
+# Generated from the private repo by ci/public-workflows.py - do not edit here.
+name: Better — stock check
+'on':
+  schedule:
+  - cron: 23 9 * * *
+  workflow_dispatch: null
+permissions:
+  contents: write
+concurrency:
+  group: refresh
+  cancel-in-progress: false
+env:
+  NODE_EXTRA_CA_CERTS: certs/missing-intermediates.pem
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.mac.outputs.skip }}
+    steps:
+    - name: Quiet logs
+      shell: bash
+      run: |-
+        cat > /tmp/ci-quiet.sh <<'EOF'
+        mkdir -p /tmp/ci-logs
+        n=$(ls /tmp/ci-logs | wc -l | tr -d ' ')
+        L=/tmp/ci-logs/$(printf %03d "$n")-$GITHUB_JOB.log
+        echo "### $GITHUB_JOB / ${GITHUB_ACTION:-step} $(date -u +%FT%TZ)" > "$L"
+        start=$(date +%s)
+        bash --noprofile --norc -eo pipefail "$1" >>"$L" 2>&1; s=$?
+        grep -E '^::(error|warning|notice)' "$L" | cut -c1-300 | head -20 || true
+        echo "exit $s after $(( $(date +%s) - start ))s (full log: encrypted artifact)"
+        exit $s
+        EOF
+    - id: mac
+      env:
+        MAC_AT: ${{ vars.MAC_CRAWLER_AT }}
+        EVENT: ${{ github.event_name }}
+      run: |
+        skip=false
+        if [ "$EVENT" = schedule ] && [ -n "$MAC_AT" ] && [ $(( $(date +%s) - MAC_AT )) -lt 86400 ]; then skip=true; fi
+        # Never start a scheduled check inside the night price window (23:00-09:00 Yerevan = 19:00-05:00 UTC):
+        # it shares the "refresh" queue and would push the night crawl toward the 09:00 deadline.
+        h=$(date -u +%-H); if [ "$EVENT" = schedule ] && { [ "$h" -ge 19 ] || [ "$h" -lt 5 ]; }; then echo "schedule started late ($(date -u +%H:%M) UTC); skipping"; skip=true; fi
+        echo "skip=$skip" >> "$GITHUB_OUTPUT"
+    - name: Encrypt the logs
+      if: always()
+      shell: bash
+      env:
+        LOG_KEY: ${{ secrets.LOG_KEY }}
+      run: |-
+        [ -d /tmp/ci-logs ] || exit 0; [ -n "$LOG_KEY" ] || { echo "no LOG_KEY"; exit 0; }
+        mkdir -p /tmp/ci-logs-out && tar czf - -C /tmp ci-logs | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:LOG_KEY -out /tmp/ci-logs-out/payload.enc
+    - name: Save the encrypted logs
+      if: always()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: logs-gate-${{ github.run_attempt }}
+        path: /tmp/ci-logs-out/payload.enc
+        retention-days: 7
+        if-no-files-found: ignore
+        overwrite: true
+  stock:
+    needs: gate
+    if: needs.gate.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+    - name: Quiet logs
+      shell: bash
+      run: |-
+        cat > /tmp/ci-quiet.sh <<'EOF'
+        mkdir -p /tmp/ci-logs
+        n=$(ls /tmp/ci-logs | wc -l | tr -d ' ')
+        L=/tmp/ci-logs/$(printf %03d "$n")-$GITHUB_JOB.log
+        echo "### $GITHUB_JOB / ${GITHUB_ACTION:-step} $(date -u +%FT%TZ)" > "$L"
+        start=$(date +%s)
+        bash --noprofile --norc -eo pipefail "$1" >>"$L" 2>&1; s=$?
+        grep -E '^::(error|warning|notice)' "$L" | cut -c1-300 | head -20 || true
+        echo "exit $s after $(( $(date +%s) - start ))s (full log: encrypted artifact)"
+        exit $s
+        EOF
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        repository: graf-zasranec/mycatalog-am
+        ssh-key: ${{ secrets.PRIVATE_REPO_KEY }}
+    - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      with:
+        node-version: '22'
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+      with:
+        python-version: '3.12'
+    - name: Check sweep concurrency and checkpoint recovery
+      run: python tools/stock-sweep-test.py
+    - name: Install the page reader
+      run: python -m pip install 'scrapling[fetchers]==0.4.15' 'beautifulsoup4==4.15.0'
+    - name: Restore this run's stock checkpoint
+      if: github.run_attempt > 1
+      continue-on-error: true
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      with:
+        name: stock-checkpoint-${{ github.run_id }}
+        path: /tmp/dl-stock-5
+    - name: Decrypt artifact stock-5
+      shell: bash
+      env:
+        LOG_KEY: ${{ secrets.LOG_KEY }}
+      run: |-
+        f=/tmp/dl-stock-5/payload.enc; [ -f "$f" ] || { echo "no artifact"; exit 0; }
+        openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:LOG_KEY -d -in "$f" | tar xzf - -C "$GITHUB_WORKSPACE"
+      if: github.run_attempt > 1
+      continue-on-error: true
+    - name: Re-read every hand row (price, date, sold out)
+      timeout-minutes: 200
+      run: node tools/confirm-hand.mjs --recheck 1 --hide-gone
+    - name: Sold-out sweep of every offer
+      id: sweep
+      timeout-minutes: 120
+      continue-on-error: true
+      env:
+        PYTHONUTF8: '1'
+      run: python tools/check-links.py --all --workers=4
+    - name: Encrypt artifact stock-8
+      shell: bash
+      env:
+        LOG_KEY: ${{ secrets.LOG_KEY }}
+      run: |-
+        mkdir -p /tmp/art-stock-8; list=(); for f in ".links.json" "data/listings.csv" "data/soldout.json"; do [ -e "$f" ] && list+=("$f"); done
+        [ ${#list[@]} -gt 0 ] || { echo "nothing to save"; exit 0; }
+        tar czf - "${list[@]}" | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:LOG_KEY -out /tmp/art-stock-8/payload.enc
+      if: always()
+    - name: Preserve the stock checkpoint
+      if: always()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: stock-checkpoint-${{ github.run_id }}
+        overwrite: true
+        retention-days: 2
+        path: /tmp/art-stock-8/payload.enc
+    - name: Commit hand rows and the sold-out list
+      run: |
+        git config user.name  "mycatalog-bot"
+        git config user.email "actions@users.noreply.github.com"
+        git add data/listings.csv data/soldout.json
+        git diff --staged --quiet && echo "nothing changed" && exit 0
+        git commit -m "stock check: $(date -u +%Y-%m-%d)"
+        for attempt in 1 2 3; do
+          git push && exit 0
+          git stash push --include-untracked -m leftovers || true
+          git fetch origin main
+          git rebase -X ours origin/main || { git rebase --abort; exit 1; }
+        done
+        exit 1
+    - name: Report an incomplete stock sweep
+      if: always() && steps.sweep.outcome == 'failure'
+      run: |
+        # A warning, not a failure: a partial sweep keeps the previous stock state for the pages it
+        # could not reach, and a red run here only sent the owner an email every night.
+        echo "::warning::Stock sweep incomplete; completed hand-row changes were preserved, unreached pages keep their previous stock state."
+    - name: Encrypt the logs
+      if: always()
+      shell: bash
+      env:
+        LOG_KEY: ${{ secrets.LOG_KEY }}
+      run: |-
+        [ -d /tmp/ci-logs ] || exit 0; [ -n "$LOG_KEY" ] || { echo "no LOG_KEY"; exit 0; }
+        mkdir -p /tmp/ci-logs-out && tar czf - -C /tmp ci-logs | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:LOG_KEY -out /tmp/ci-logs-out/payload.enc
+    - name: Save the encrypted logs
+      if: always()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: logs-stock-${{ github.run_attempt }}
+        path: /tmp/ci-logs-out/payload.enc
+        retention-days: 7
+        if-no-files-found: ignore
+        overwrite: true
+defaults:
+  run:
+    shell: bash /tmp/ci-quiet.sh {0}

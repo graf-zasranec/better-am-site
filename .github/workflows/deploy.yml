@@ -1,0 +1,263 @@
+# Generated from the private repo by ci/public-workflows.py - do not edit here.
+name: Better — refresh prices
+'on':
+  schedule:
+  - cron: 30 0 * * *
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: Shop refresh scope
+        type: choice
+        default: all
+        options:
+        - all
+        - eldorado
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: refresh
+  cancel-in-progress: false
+env:
+  NODE_EXTRA_CA_CERTS: certs/missing-intermediates.pem
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.mac.outputs.skip }}
+    steps:
+    - name: Quiet logs
+      shell: bash
+      run: |-
+        cat > /tmp/ci-quiet.sh <<'EOF'
+        mkdir -p /tmp/ci-logs
+        n=$(ls /tmp/ci-logs | wc -l | tr -d ' ')
+        L=/tmp/ci-logs/$(printf %03d "$n")-$GITHUB_JOB.log
+        echo "### $GITHUB_JOB / ${GITHUB_ACTION:-step} $(date -u +%FT%TZ)" > "$L"
+        start=$(date +%s)
+        bash --noprofile --norc -eo pipefail "$1" >>"$L" 2>&1; s=$?
+        grep -E '^::(error|warning|notice)' "$L" | cut -c1-300 | head -20 || true
+        echo "exit $s after $(( $(date +%s) - start ))s (full log: encrypted artifact)"
+        exit $s
+        EOF
+    - id: mac
+      env:
+        MAC_AT: ${{ vars.MAC_CRAWLER_AT }}
+        EVENT: ${{ github.event_name }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        skip=false
+        if [ "$EVENT" = schedule ] && [ -n "$MAC_AT" ] && [ $(( $(date +%s) - MAC_AT )) -lt 21600 ]; then skip=true; fi
+        # the Mac's night chain already started tonight's crawl
+        if [ "$EVENT" = schedule ] && [ "$(gh run list -R "$GITHUB_REPOSITORY" --workflow deploy.yml -L 5 --json databaseId,createdAt -q "[.[]|select(.databaseId != ${{ github.run_id }} and (now - (.createdAt|fromdateiso8601)) < 18000)]|length")" != 0 ]; then skip=true; fi
+        # GitHub may start a scheduled run hours late (6 Dec 2026: the 04:30 run began at 12:01 and held every
+        # Mac price push until afternoon). Past 07:00 Yerevan it cannot finish before 09:00, so stand aside.
+        if [ "$EVENT" = schedule ] && [ "$(date -u +%-H)" -ge 3 ]; then echo "schedule started late ($(date -u +%H:%M) UTC); skipping"; skip=true; fi
+        echo "skip=$skip" >> "$GITHUB_OUTPUT"
+    - name: Encrypt the logs
+      if: always()
+      shell: bash
+      env:
+        LOG_KEY: ${{ secrets.LOG_KEY }}
+      run: |-
+        [ -d /tmp/ci-logs ] || exit 0; [ -n "$LOG_KEY" ] || { echo "no LOG_KEY"; exit 0; }
+        mkdir -p /tmp/ci-logs-out && tar czf - -C /tmp ci-logs | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:LOG_KEY -out /tmp/ci-logs-out/payload.enc
+    - name: Save the encrypted logs
+      if: always()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: logs-gate-${{ github.run_attempt }}
+        path: /tmp/ci-logs-out/payload.enc
+        retention-days: 7
+        if-no-files-found: ignore
+        overwrite: true
+  refresh:
+    needs: gate
+    if: needs.gate.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+    - name: Quiet logs
+      shell: bash
+      run: |-
+        cat > /tmp/ci-quiet.sh <<'EOF'
+        mkdir -p /tmp/ci-logs
+        n=$(ls /tmp/ci-logs | wc -l | tr -d ' ')
+        L=/tmp/ci-logs/$(printf %03d "$n")-$GITHUB_JOB.log
+        echo "### $GITHUB_JOB / ${GITHUB_ACTION:-step} $(date -u +%FT%TZ)" > "$L"
+        start=$(date +%s)
+        bash --noprofile --norc -eo pipefail "$1" >>"$L" 2>&1; s=$?
+        grep -E '^::(error|warning|notice)' "$L" | cut -c1-300 | head -20 || true
+        echo "exit $s after $(( $(date +%s) - start ))s (full log: encrypted artifact)"
+        exit $s
+        EOF
+    - name: Read the first attempt's private commit
+      if: github.run_attempt > 1
+      continue-on-error: true
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      with:
+        name: refresh-checkpoint
+        path: /tmp/sha-cp
+        github-token: ${{ github.token }}
+        run-id: ${{ github.run_id }}
+    - name: Private commit for the retry
+      if: github.run_attempt > 1
+      shell: bash
+      continue-on-error: true
+      env:
+        LOG_KEY: ${{ secrets.LOG_KEY }}
+      run: |-
+        f=/tmp/sha-cp/payload.enc; [ -f "$f" ] || exit 0
+        mkdir -p /tmp/sha-x && openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:LOG_KEY -d -in "$f" | tar xzf - -C /tmp/sha-x .private-sha 2>/dev/null || exit 0
+        echo "PRIVATE_SHA=$(cat /tmp/sha-x/.private-sha)" >> "$GITHUB_ENV"
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        ref: ${{ github.run_attempt == 1 && 'main' || env.PRIVATE_SHA || 'main' }}
+        repository: graf-zasranec/mycatalog-am
+        ssh-key: ${{ secrets.PRIVATE_REPO_KEY }}
+    - name: Remember the private commit
+      shell: bash
+      run: git rev-parse HEAD > .private-sha
+    - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      with:
+        node-version: '22'
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+      with:
+        python-version: '3.12'
+    - name: Install the cache reader
+      run: python -m pip install 'scrapling[fetchers]==0.4.15' 'pillow==12.3.0' 'beautifulsoup4==4.15.0'
+    - name: Install the build tools
+      run: npm ci --ignore-scripts
+    - name: Validate publication and recovery before crawling
+      run: node tools/release-assets-test.mjs
+    - name: Restore interrupted refresh checkpoint
+      if: github.run_attempt > 1
+      continue-on-error: true
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      with:
+        name: refresh-checkpoint
+        path: /tmp/dl-refresh-6
+        github-token: ${{ github.token }}
+        run-id: ${{ github.run_id }}
+    - name: Decrypt artifact refresh-6
+      shell: bash
+      env:
+        LOG_KEY: ${{ secrets.LOG_KEY }}
+      run: |-
+        f=/tmp/dl-refresh-6/payload.enc; [ -f "$f" ] || { echo "no artifact"; exit 0; }
+        openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:LOG_KEY -d -in "$f" | tar xzf - -C "$GITHUB_WORKSPACE"
+      if: github.run_attempt > 1
+      continue-on-error: true
+    - name: Refresh caches, hand rows, shop prices and build
+      id: prices
+      timeout-minutes: 330
+      env:
+        BETTER_ROW_LIMIT: '400'
+        SCRAPE_LANES: '4'
+        BETTER_FORCE_SCRAPLING: '1'
+        BETTER_RELAY: https://relay.better.am/
+        BETTER_RELAY_KEY: ${{ secrets.BETTER_RELAY_KEY }}
+        BETTER_REFRESH_SCOPE: ${{ inputs.scope || 'all' }}
+        BETTER_REFRESH_RESUME: ${{ github.run_attempt > 1 && '1' || '0' }}
+      run: node tools/refresh.mjs
+    - name: Encrypt artifact refresh-8
+      shell: bash
+      env:
+        LOG_KEY: ${{ secrets.LOG_KEY }}
+      run: |-
+        mkdir -p /tmp/art-refresh-8; list=(); for f in "data/unmatched.json"; do [ -e "$f" ] && list+=("$f"); done
+        [ ${#list[@]} -gt 0 ] || { echo "nothing to save"; exit 0; }
+        tar czf - "${list[@]}" | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:LOG_KEY -out /tmp/art-refresh-8/payload.enc
+      if: always() && hashFiles('data/unmatched.json') != ''
+    - name: Save unmatched shop listings
+      if: always() && hashFiles('data/unmatched.json') != ''
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: unmatched
+        retention-days: 7
+        overwrite: true
+        if-no-files-found: warn
+        path: /tmp/art-refresh-8/payload.enc
+    - name: Commit refreshed prices and history
+      run: |
+        git config user.name  "mycatalog-bot"
+        git config user.email "actions@users.noreply.github.com"
+        # Only inputs are committed: prices, history and the photo derivatives. The pages are
+        # built by pages.yml when this run finishes (2026-11-08), so a concurrent publish no
+        # longer means rebuilding and re-committing 11,000 generated files.
+        crawl_base=$(git rev-parse HEAD)
+        git add data/prices.json data/history.json data/eldorado.json data/eldorado-refresh-report.json data/colour-report.json data/zigzag.json data/listings.csv data/links.csv data/phones.json
+        # every product id and /gin/ page ever published (build.mjs appends them); a page that later
+        # leaves the site redirects only if its id is remembered here, else Google files a 404 (9 Dec 2026)
+        git add data/known.json data/gin-known.json
+        if ! git diff --cached --quiet; then
+          git commit -m "prices: $(date -u +%Y-%m-%d)"
+        fi
+        source_commit=$(git rev-parse HEAD)
+        for attempt in 1 2 3; do
+          # images/thumb is not in git since 11 Dec 2026: pages.yml makes the thumbnails
+          git add data/thumbnails.json data/photo-native-metrics.json images/social
+          if ! git diff --cached --quiet; then
+            git commit -m "Refresh photo derivatives"
+          fi
+          git push && exit 0
+          if [ "$attempt" -eq 3 ]; then exit 1; fi
+          git fetch origin main
+          # Git can splice two snapshots into valid JSON with different meaning.
+          # Keep the crawl checkpoint and the published data if both writers touched a source file.
+          while IFS= read -r source_file; do
+            if ! git diff --quiet "$crawl_base" origin/main -- "$source_file"; then
+              echo "::error::Concurrent catalogue source update: $source_file" >&2
+              exit 1
+            fi
+          done < <(git diff --name-only "$crawl_base" "$source_commit")
+          git stash push --include-untracked -m leftovers
+          git reset --keep "$source_commit"
+          git rebase -X ours origin/main || { git rebase --abort; exit 1; }
+          crawl_base=$(git rev-parse origin/main)
+          source_commit=$(git rev-parse HEAD)
+          # Match refresh.mjs: regenerate the photo derivatives from the merged photos.
+          for producer in photo-box thumbnails social; do
+            # no thumbnails on this runner (not in git since 11 Dec): rebuilding all would take 40+ minutes
+            if [ "$producer" = thumbnails ] && [ -z "$(ls images/thumb 2>/dev/null | head -1)" ]; then continue; fi
+            python3 "tools/$producer.py" || echo "::warning::Could not regenerate $producer"
+          done
+        done
+    - name: Encrypt artifact refresh-10
+      shell: bash
+      env:
+        LOG_KEY: ${{ secrets.LOG_KEY }}
+      run: |-
+        mkdir -p /tmp/art-refresh-10; list=(); for f in ".scrape-partial.json" ".refresh-prepared.json" "data/eldorado.json" "data/eldorado-refresh-report.json" "data/zigzag.json" "data/listings.csv" "data/links.csv" "data/prices.json" "data/history.json" "data/phones.json" ".private-sha"; do [ -e "$f" ] && list+=("$f"); done
+        [ ${#list[@]} -gt 0 ] || { echo "nothing to save"; exit 0; }
+        tar czf - "${list[@]}" | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:LOG_KEY -out /tmp/art-refresh-10/payload.enc
+      if: always() && (steps.prices.outcome != 'success' || failure())
+    - name: Save interrupted refresh checkpoint
+      if: always() && (steps.prices.outcome != 'success' || failure())
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: refresh-checkpoint
+        retention-days: 2
+        overwrite: true
+        if-no-files-found: warn
+        path: /tmp/art-refresh-10/payload.enc
+    - name: Encrypt the logs
+      if: always()
+      shell: bash
+      env:
+        LOG_KEY: ${{ secrets.LOG_KEY }}
+      run: |-
+        [ -d /tmp/ci-logs ] || exit 0; [ -n "$LOG_KEY" ] || { echo "no LOG_KEY"; exit 0; }
+        mkdir -p /tmp/ci-logs-out && tar czf - -C /tmp ci-logs | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:LOG_KEY -out /tmp/ci-logs-out/payload.enc
+    - name: Save the encrypted logs
+      if: always()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: logs-refresh-${{ github.run_attempt }}
+        path: /tmp/ci-logs-out/payload.enc
+        retention-days: 7
+        if-no-files-found: ignore
+        overwrite: true
+defaults:
+  run:
+    shell: bash /tmp/ci-quiet.sh {0}
