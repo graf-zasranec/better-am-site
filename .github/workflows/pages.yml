@@ -146,7 +146,7 @@ jobs:
         tar --exclude=./.git --exclude=./.github --exclude=./_site --exclude=./node_modules \
             --exclude=./images/cut --exclude=./images/thumb --exclude=./images/social \
             --exclude=./images/_src --exclude=./images/_cand \
-            --exclude=./tools --exclude=./docs --exclude=./graphify-out --exclude=./.codex \
+            --exclude=./tools --exclude=./ci --exclude=./certs --exclude=./docs --exclude=./graphify-out --exclude=./.codex \
             --exclude='./*.md' --exclude='./images/*.txt' --exclude='./*.mjs' --exclude=./refresh.cmd \
             --exclude=./package.json --exclude=./package-lock.json --exclude=./_app.js --exclude=./_shell.html \
             --exclude=./.gitignore --exclude=./.gitattributes -cf - . | tar -xf - -C _site
