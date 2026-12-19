@@ -166,6 +166,9 @@ jobs:
         mkdir -p _site/images/social && cp images/social/better-am.jpg images/social/better-am-hy.jpg \
           images/social/better-am-ru.jpg images/social/better-am-en.jpg _site/images/social/
         touch _site/.nojekyll
+        # hidden files now ship (for .well-known): keep only those two, never a stray .scrape-partial.json or .codex
+        find _site -mindepth 1 -maxdepth 1 -name '.*' ! -name .well-known ! -name .nojekyll -exec rm -rf {} +
+        find _site -mindepth 2 -name '.*' ! -path '_site/.well-known/*' -exec rm -rf {} + 2>/dev/null || true
         du -sh _site | cut -f1
     - name: Snapshot the live sitemap
       continue-on-error: true
@@ -176,6 +179,7 @@ jobs:
       with:
         path: _site
         name: ${{ env.PAGES_ARTIFACT }}
+        include-hidden-files: true
       if: '!inputs.test'
     - name: Wait for Pages artifact metadata
       env:
