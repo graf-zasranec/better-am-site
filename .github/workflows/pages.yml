@@ -151,7 +151,7 @@ jobs:
             --exclude=./package.json --exclude=./package-lock.json --exclude=./_app.js --exclude=./_shell.html \
             --exclude=./.gitignore --exclude=./.gitattributes -cf - . | tar -xf - -C _site
         # nothing the site loads may have been left out
-        for f in index.html sw.js site.webmanifest robots.txt data/history.json; do test -s "_site/$f" || { echo "::error::$f missing"; exit 1; }; done
+        for f in index.html sw.js site.webmanifest robots.txt .well-known/security.txt security.txt data/history.json; do test -s "_site/$f" || { echo "::error::$f missing"; exit 1; }; done
         ! grep -rqE '"/?(tools|docs)/' _site/index.html || { echo "::error::index.html links into an excluded folder"; exit 1; }
         # Owner, 11 Dec 2026: crawl results, shop maps, link lists and QA files are not published.
         # Only what browsers, the app (phones/prices/thumbnails), the message bot (bot/) and the photo
