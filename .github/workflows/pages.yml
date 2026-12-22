@@ -78,12 +78,24 @@ jobs:
         mkdir -p images/thumb
         rclone copy r2:better-images/images/thumb images/thumb --transfers 32 --checkers 32 --stats-one-line -v 2>&1 | tail -2
         ls images/thumb | wc -l
+    - name: Which photos are already done
+      uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+      with:
+        path: images/_derived
+        key: derived-${{ github.run_id }}
+        restore-keys: derived-
     - name: Photo derivatives
       run: |
         python -m pip install -q 'pillow==12.3.0'
         for producer in photo-box thumbnails social; do
           python3 "tools/$producer.py" | tail -1 || echo "::warning::$producer failed; publishing the committed files"
         done
+    - name: Remember which photos are done
+      continue-on-error: true
+      uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+      with:
+        path: images/_derived
+        key: derived-${{ github.run_id }}-${{ github.run_attempt }}
     - name: Build the site
       run: |
         npm ci --ignore-scripts
@@ -145,7 +157,7 @@ jobs:
         mkdir -p _site
         tar --exclude=./.git --exclude=./.github --exclude=./_site --exclude=./node_modules \
             --exclude=./images/cut --exclude=./images/thumb --exclude=./images/social \
-            --exclude=./images/_src --exclude=./images/_cand \
+            --exclude=./images/_src --exclude=./images/_cand --exclude=./images/_derived \
             --exclude=./tools --exclude=./ci --exclude=./certs --exclude=./docs --exclude=./graphify-out --exclude=./.codex \
             --exclude='./*.md' --exclude='./images/*.txt' --exclude='./*.mjs' --exclude=./refresh.cmd \
             --exclude=./package.json --exclude=./package-lock.json --exclude=./_app.js --exclude=./_shell.html \
