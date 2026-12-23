@@ -163,16 +163,17 @@ jobs:
             --exclude=./package.json --exclude=./package-lock.json --exclude=./_app.js --exclude=./_shell.html \
             --exclude=./.gitignore --exclude=./.gitattributes -cf - . | tar -xf - -C _site
         # nothing the site loads may have been left out
-        for f in index.html sw.js site.webmanifest robots.txt .well-known/security.txt security.txt data/history.json; do test -s "_site/$f" || { echo "::error::$f missing"; exit 1; }; done
+        for f in index.html sw.js site.webmanifest robots.txt .well-known/security.txt security.txt; do test -s "_site/$f" || { echo "::error::$f missing"; exit 1; }; done
         ! grep -rqE '"/?(tools|docs)/' _site/index.html || { echo "::error::index.html links into an excluded folder"; exit 1; }
         # Owner, 11 Dec 2026: crawl results, shop maps, link lists and QA files are not published.
         # Only what browsers, the app (phones/prices/thumbnails), the message bot (bot/) and the photo
         # backlog read goes live; the rest stays in the repo for the build.
-        keep='^(site-.*|details|startup|bot|startup-manifest\.json|history\.json|prices\.json|phones\.json|thumbnails\.json|photos-needed\.json)$'
+        # 23 Dec: the full price history (history.json) is not published either; pages read data/details/ pieces.
+        keep='^(site-.*|details|startup|bot|startup-manifest\.json|prices\.json|phones\.json|thumbnails\.json|photos-needed\.json)$'
         for f in _site/data/*; do n=$(basename "$f"); [[ "$n" =~ $keep ]] || rm -rf -- "$f"; done
         rm -rf _site/certs
         echo "data/ published: $(ls _site/data | grep -vc '^site-') files + $(ls _site/data | grep -c '^site-') bundles"
-        for f in data/history.json data/startup-manifest.json data/prices.json; do test -s "_site/$f" || { echo "::error::$f missing after the data trim"; exit 1; }; done
+        for f in data/startup-manifest.json data/prices.json; do test -s "_site/$f" || { echo "::error::$f missing after the data trim"; exit 1; }; done
         # the site-wide share cards (hy + the /ru/ and /en/ ones) are linked from better.am itself;
         # copying only better-am.jpg left /ru/ and /en/ shares without a picture (404, health check 11 Dec)
         mkdir -p _site/images/social && cp images/social/better-am.jpg images/social/better-am-hy.jpg \
