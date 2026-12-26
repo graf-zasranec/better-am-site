@@ -87,9 +87,11 @@ jobs:
     - name: Photo derivatives
       run: |
         python -m pip install -q 'pillow==12.3.0'
+        # side by side (26 Dec): each reads the photos and writes its own files
         for producer in photo-box thumbnails social; do
-          python3 "tools/$producer.py" | tail -1 || echo "::warning::$producer failed; publishing the committed files"
+          { python3 "tools/$producer.py" | tail -1 || echo "::warning::$producer failed; publishing the committed files"; } &
         done
+        wait
     - name: Remember which photos are done
       continue-on-error: true
       uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
@@ -143,13 +145,17 @@ jobs:
         # else (an empty cache and a failed R2 copy) upload the new ones and delete nothing
         missing=$(node -e "const fs=require('fs');let n=0;for(const t of Object.values(JSON.parse(fs.readFileSync('data/thumbnails.json','utf8')))){const b=t.slice(0,-5);for(const f of [t,b+'-240.webp',b+'-320.webp'])if(!fs.existsSync(f))n++}console.log(n)")
         if [ "$missing" = 0 ]; then mode=sync; else mode=copy; echo "::warning::$missing thumbnails missing here; uploading new ones only, deleting nothing"; fi
+        # the three folders side by side (26 Dec); each is waited for by number, so one that fails still stops the publish
         rclone $mode images/thumb r2:better-images/images/thumb --checksum --transfers 32 --checkers 32 --max-delete 15000 \
-          --header-upload 'Cache-Control: public, max-age=31536000, immutable' --stats-one-line -v 2>&1 | tail -3
+          --header-upload 'Cache-Control: public, max-age=31536000, immutable' --stats-one-line -v 2>&1 | tail -3 &
+        jobs="$!"
         # photos and share cards keep their name when replaced: an hour in browsers, six at the edge
         for d in cut social; do
           rclone sync images/$d r2:better-images/images/$d --checksum --transfers 32 --checkers 32 --max-delete 15000 \
-            --header-upload 'Cache-Control: public, max-age=3600, s-maxage=21600' --stats-one-line -v 2>&1 | tail -3
+            --header-upload 'Cache-Control: public, max-age=3600, s-maxage=21600' --stats-one-line -v 2>&1 | tail -3 &
+          jobs="$jobs $!"
         done
+        for j in $jobs; do wait "$j"; done
       if: '!inputs.test'
     - name: Assemble the site without the R2 photos
       run: |
